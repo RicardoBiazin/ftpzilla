@@ -190,31 +190,30 @@ class SftpRemote(Remote):
         self.fingerprint = impressao(chave)
         nome = _nome_host(host, porta)
 
-        decisao = (getattr(self.site, "opcoes", {}) or {}).get("aceitar_chave", "")
-        if decisao in ("salvar", "uma_vez"):
-            # o usuario acabou de responder o dialogo de confianca
+        opcoes = getattr(self.site, "opcoes", {}) or {}
+        conhecidas = carregar_known_hosts(
+            opcoes.get("usar_known_hosts_do_ssh", True))
+        esperadas = conhecidas.lookup(nome)
+        guardada = esperadas.get(chave.get_name()) if esperadas else None
+        if guardada is not None and guardada.asbytes() == chave.asbytes():
+            return
+        mudou = guardada is not None
+
+        # O usuario respondeu o dialogo de confianca. A resposta vale para a
+        # chave que ele VIU, e nao para "qualquer chave deste servidor": antes
+        # ela ficava gravada no site e toda conexao seguinte aceitava (e
+        # regravava) a chave que viesse, que e o que alguem no meio do caminho
+        # precisa para nao ser notado.
+        decisao = opcoes.get("aceitar_chave", "")
+        aceita = opcoes.get("chave_aceita", "")
+        if decisao in ("salvar", "uma_vez") and aceita == self.fingerprint:
             if decisao == "salvar":
                 gravar_known_host(host, porta, chave)
-            try:
-                self.site.opcoes.pop("aceitar_chave", None)
-            except Exception:
-                pass
             return
-
-        conhecidas = carregar_known_hosts(
-            (getattr(self.site, "opcoes", {}) or {}).get("usar_known_hosts_do_ssh",
-                                                         True))
-        esperadas = conhecidas.lookup(nome)
-        if esperadas is None:
-            raise ErroChaveDesconhecida(host, self.fingerprint, mudou=False)
-        guardada = esperadas.get(chave.get_name())
-        if guardada is None:
-            # o servidor apresentou um tipo de chave que nunca vimos dele;
-            # pode ser so uma chave nova do mesmo servidor, mas quem decide
-            # continua sendo o usuario
-            raise ErroChaveDesconhecida(host, self.fingerprint, mudou=False)
-        if guardada.asbytes() != chave.asbytes():
-            raise ErroChaveDesconhecida(host, self.fingerprint, mudou=True)
+        # sem resposta, ou resposta para outra chave. Tipo de chave nunca
+        # visto deste servidor (esperadas sem este tipo) tambem pergunta:
+        # pode ser so uma chave nova, mas quem decide e o usuario
+        raise ErroChaveDesconhecida(host, self.fingerprint, mudou=mudou)
 
     def _autenticar(self) -> None:
         paramiko = _paramiko()

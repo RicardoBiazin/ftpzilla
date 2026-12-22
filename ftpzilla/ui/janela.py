@@ -23,6 +23,7 @@ from .. import __version__, log, remotes, segredos, util
 from .. import conflitos as conflitos_mod
 from ..fila import GerenciadorFila
 from ..fila_store import BAIXAR, ENVIAR
+from ..remotes.local import LocalRemote
 from ..sites import GerenteSites, site_rapido
 from . import dialogos, tema
 from .ponte import Ponte
@@ -442,13 +443,16 @@ class JanelaPrincipal(ttk.Frame):
 
     # --- fila -------------------------------------------------------------
     def _abrir_fila(self) -> None:
-        self.fila = GerenciadorFila(self.gerente, ao_mudar=self._fila_mudou)
+        # sem ao_mudar: a FilaView pergunta a fila o que mudou a cada tick
+        # (GerenciadorFila.mudancas). O aviso vinha a cada arquivo concluido
+        # e mandava redesenhar a lista INTEIRA, o que com milhares de itens
+        # travava a janela.
+        self.fila = GerenciadorFila(self.gerente)
         self.fila.abrir()
         self.fila_view = FilaView(self.quadro_fila, self.fila,
                                   ao_status=self.status)
         self.fila_view.pack(fill="both", expand=True)
-        # a fila ja vem do banco com itens: sem isto a lista so apareceria
-        # depois da primeira acao (o aviso ao_mudar nao dispara na abertura)
+        # a fila ja vem do banco com itens: a lista aparece no primeiro tick
         self.fila_view.marcar_sujo()
         self.after(250, self._tick_fila)
 
@@ -532,14 +536,19 @@ class JanelaPrincipal(ttk.Frame):
 
         self.ponte.chamar(enfileirar)
 
-    def _baixar_para(self, painel) -> None:
-        """Substitui o arrastar para fora da janela, que o Tkinter nao faz."""
-        from tkinter import filedialog
-        itens = [e for e in painel.selecionados() if not e.is_dir]
+    def _baixar_para(self, painel, pasta: str = "") -> None:
+        """Substitui o arrastar para fora da janela, que o Tkinter nao faz.
+
+        Aceita pasta: antes as pastas da selecao eram descartadas em
+        silencio e so os arquivos soltos chegavam.
+        """
+        itens = painel.selecionados()
         if not itens:
             return
-        pasta = filedialog.askdirectory(parent=self,
-                                        title="Baixar para qual pasta?")
+        if not pasta:
+            from tkinter import filedialog
+            pasta = filedialog.askdirectory(parent=self,
+                                            title="Baixar para qual pasta?")
         if not pasta:
             return
         aba = self.aba_atual()
@@ -547,9 +556,19 @@ class JanelaPrincipal(ttk.Frame):
         destino = pasta.replace("\\", "/")
         sentido = ENVIAR if remoto.is_local else BAIXAR
         site = getattr(aba, "site", None) if sentido == BAIXAR else None
+        local = LocalRemote()
+        if any(e.is_dir for e in itens):
+            self._expandir_e_enfileirar(
+                site, sentido, remoto,
+                [remoto.juntar(painel.caminho, e.name) for e in itens],
+                destino, local)
+            return
         pares = [(remoto.juntar(painel.caminho, e.name),
-                  destino + "/" + e.name, e.size, e.mtime) for e in itens]
-        self._enfileirar(site, sentido, pares)
+                  local.juntar(destino, e.name), e.size, e.mtime)
+                 for e in itens]
+        # o destino e o disco: e nele que se confere o que ja existe (antes,
+        # do painel local, a conferencia ia listar o servidor)
+        self._enfileirar(site, sentido, pares, remoto_destino=local)
 
     # --- favoritos --------------------------------------------------------
     def favoritar_atual(self) -> None:
@@ -693,17 +712,6 @@ class JanelaPrincipal(ttk.Frame):
         self.status("Limite de banda: %s."
                     % ("sem limite" if not kbs else util.fmt_velocidade(kbs * 1024)))
 
-    def _fila_mudou(self) -> None:
-        """Chamado das threads da fila: so levanta a bandeira.
-
-        Tocar em widget daqui seria tocar em Tk de outra thread, que e o
-        jeito classico de travar um programa Tkinter de forma irreproduzivel.
-        """
-        try:
-            self.fila_view.marcar_sujo()
-        except Exception:
-            pass
-
     def _tick_fila(self) -> None:
         """Barra de status global. Le o agregado, nunca item por item."""
         if not self._vivo:
@@ -737,55 +745,109 @@ class JanelaPrincipal(ttk.Frame):
         sentido = ENVIAR if remoto_origem.is_local else BAIXAR
         site = getattr(aba, "site", None)
         pasta_destino = destino.caminho
-        caminhos = [remoto_origem.juntar(origem.caminho, e.name) for e in itens]
-        tem_pasta = any(e.is_dir for e in itens)
 
-        if not tem_pasta:
-            pares = [(remoto_origem.juntar(origem.caminho, e.name),
-                      remoto_destino.juntar(pasta_destino, e.name),
-                      e.size, e.mtime) for e in itens]
-            self._enfileirar(site, sentido, pares)
+        if any(e.is_dir for e in itens):
+            self._expandir_e_enfileirar(
+                site, sentido, remoto_origem,
+                [remoto_origem.juntar(origem.caminho, e.name) for e in itens],
+                pasta_destino, remoto_destino)
             return
+        pares = [(remoto_origem.juntar(origem.caminho, e.name),
+                  remoto_destino.juntar(pasta_destino, e.name),
+                  e.size, e.mtime) for e in itens]
+        self._enfileirar(site, sentido, pares, remoto_destino=remoto_destino)
 
-        # ha pasta na selecao: percorrer pode demorar, entao vai para uma
-        # thread e a janela continua respondendo
+    def _expandir_e_enfileirar(self, site, sentido: str, remoto_origem,
+                               caminhos, pasta_destino: str,
+                               remoto_destino) -> None:
+        """Le as pastas da selecao numa thread e manda o resultado para a
+        fila. A janela continua respondendo e a barra de status mostra
+        quantas pastas e arquivos ja foram lidos: uma vendor de site PHP
+        leva minutos, e sem contagem parecia que nada estava acontecendo.
+        """
         self.status("Lendo as pastas selecionadas...")
+        ultimo = [0.0]
+
+        def progresso(pastas: int, arquivos: int, atual: str) -> None:
+            agora = time.monotonic()
+            if agora - ultimo[0] < 0.25:
+                return
+            ultimo[0] = agora
+            texto = ("Lendo as pastas: %d lida(s), %d arquivo(s) ate agora"
+                     " - %s" % (pastas, arquivos, atual))
+            self.ponte.chamar(lambda: self.status(texto))
+
+        def abrir():
+            conexao = remotes.make_remote(site.revelado())
+            conexao.conectar()
+            return conexao
 
         def trabalhar():
+            avisos, vazias = [], []
+            inicio = time.monotonic()
             try:
                 if remoto_origem.is_local:
-                    leitor, fechar = remoto_origem, False
+                    pares = self.fila.expandir(
+                        remoto_origem, sentido, caminhos, pasta_destino,
+                        remoto_destino, progresso=progresso, avisos=avisos,
+                        vazias=vazias)
                 else:
-                    leitor, fechar = remotes.make_remote(site.revelado()), True
-                    leitor.conectar()
-                try:
-                    pares = self.fila.expandir(leitor, sentido, caminhos,
-                                               pasta_destino, remoto_destino)
-                finally:
-                    if fechar:
-                        leitor.fechar()
+                    # nuvem: o limite e a cota de requisicoes, nao a ida e
+                    # volta; ler em paralelo so gastaria cota
+                    nuvem = bool(getattr(remoto_origem, "provedor", ""))
+                    conexoes = 1 if nuvem else max(1, min(
+                        4, int(getattr(site, "max_conexoes", 0) or 4)))
+                    pares = self.fila.expandir_paralelo(
+                        abrir, sentido, caminhos, pasta_destino,
+                        remoto_destino, conexoes=conexoes,
+                        progresso=progresso, avisos=avisos, vazias=vazias)
             except Exception as e:      # noqa: BLE001
-                self.ponte.chamar(
-                    lambda: self.status("Nao deu para ler a pasta: %s" % e))
+                # a mensagem vira texto AQUI: o 'e' deixa de existir quando o
+                # except termina, e a lambda rodaria depois, na outra thread
+                mensagem = "Nao deu para ler as pastas selecionadas: %s" % e
+                self.logger.error("%s", mensagem)
+                self.ponte.chamar(lambda: self.status(mensagem))
                 return
-            self.ponte.chamar(lambda: self._enfileirar(site, sentido, pares))
+            self.logger.info("Pastas lidas em %.1f s: %d arquivo(s).",
+                             time.monotonic() - inicio, len(pares))
+            self.ponte.chamar(lambda: self._enfileirar(
+                site, sentido, pares, vazias=vazias,
+                remoto_destino=remoto_destino, avisos=avisos))
 
         threading.Thread(target=trabalhar, name="expandir", daemon=True).start()
 
-    def _enfileirar(self, site, sentido: str, pares) -> None:
+    def _enfileirar(self, site, sentido: str, pares, vazias=(),
+                    remoto_destino=None, avisos=()) -> None:
         """Confere o que ja existe no destino ANTES de enfileirar.
 
         Sobrescrever calado e o jeito mais facil de destruir trabalho: a
         pessoa arrasta a pasta de novo "so para pegar o que faltava" e perde
         o que tinha editado do outro lado.
+
+        vazias: pastas de destino sem nenhum arquivo dentro; a fila so leva
+        arquivo, entao elas sao criadas aqui, depois da pessoa confirmar.
         """
-        if not pares:
-            self.status("Nada para transferir.")
+        fora = ""
+        if avisos:
+            fora = (" %d item(ns) ficaram de fora (sem permissao ou atalho);"
+                    " veja o Log." % len(avisos))
+        if not pares and not vazias:
+            self.status("Nada para transferir." + fora)
             return
 
-        pares, acoes = self._resolver_conflitos(site, sentido, pares)
+        resolvido = self._resolver_conflitos(site, sentido, pares,
+                                             remoto_destino)
+        if resolvido is None:
+            self.status("Transferencia cancelada.")
+            return
+        pares, acoes = resolvido
+        if vazias:
+            self._criar_pastas_vazias(site, vazias, remoto_destino)
         if not pares:
-            self.status("Nada a transferir: tudo ja estava no destino.")
+            self.status(("Nada a transferir: tudo ja estava no destino."
+                         if not vazias else
+                         "%d pasta(s) vazia(s) criada(s)." % len(vazias))
+                        + fora)
             return
 
         itens = self.fila.montar_itens(site, sentido, pares)
@@ -794,13 +856,56 @@ class JanelaPrincipal(ttk.Frame):
         self.fila.enfileirar(itens)
         self.fila_view.marcar_sujo()
         self.rodape.select(self.quadro_fila)
-        self.status("%d arquivo(s) na fila." % len(itens))
+        self.status("%d arquivo(s) na fila.%s" % (len(itens), fora))
 
-    def _resolver_conflitos(self, site, sentido: str, pares):
-        """Devolve (pares, acoes) depois de perguntar o que fazer."""
-        remoto = None
+    def _criar_pastas_vazias(self, site, pastas, remoto_destino) -> None:
+        """Cria no destino as pastas que nao tem arquivo nenhum dentro."""
+        if remoto_destino is None or remoto_destino.is_local:
+            local = LocalRemote()
+            for pasta in pastas:
+                try:
+                    os.makedirs(local.nativo(pasta), exist_ok=True)
+                except OSError as e:
+                    self.logger.warning("Nao deu para criar a pasta %s: %s",
+                                        pasta, e)
+            return
+        if site is None:
+            return
+
+        def trabalhar():
+            conexao = None
+            try:
+                conexao = remotes.make_remote(site.revelado())
+                conexao.conectar()
+                for pasta in pastas:
+                    try:
+                        conexao.criar_pastas(pasta)
+                    except Exception as e:      # noqa: BLE001
+                        self.logger.warning("Nao deu para criar a pasta %s: "
+                                            "%s", pasta, e)
+            except Exception as e:      # noqa: BLE001
+                self.logger.warning("Nao deu para criar as pastas vazias: %s",
+                                    e)
+            finally:
+                if conexao is not None:
+                    try:
+                        conexao.fechar()
+                    except Exception:       # noqa: BLE001
+                        pass
+
+        threading.Thread(target=trabalhar, name="pastas-vazias",
+                         daemon=True).start()
+
+    def _resolver_conflitos(self, site, sentido: str, pares,
+                            remoto_destino=None):
+        """Devolve (pares, acoes) depois de perguntar o que fazer, ou None
+        se a pessoa cancelou."""
+        if not pares:
+            return [], []
+        remoto = remoto_destino
         aba = self.aba_atual()
-        if sentido != BAIXAR and aba is not None and aba.direita is not None:
+        if remoto is None and sentido != BAIXAR and aba is not None \
+                and aba.direita is not None:
             remoto = aba.direita.nav.remote
         try:
             achados = conflitos_mod.detectar(pares, sentido, remoto)
@@ -813,7 +918,7 @@ class JanelaPrincipal(ttk.Frame):
 
         dialogo = ConflitosDialog(self.root, achados, len(pares))
         if dialogo.cancelou:
-            return [], []
+            return None
         pares, acoes, pulados = conflitos_mod.aplicar(pares, achados,
                                                       dialogo.decisoes)
         if pulados:

@@ -1,13 +1,14 @@
 """A fila na tela.
 
 Regra de desempenho que molda este arquivo: a cada 250 ms so sao atualizadas
-as linhas dos itens EM ANDAMENTO - tipicamente menos de dez. Redesenhar a
-fila inteira nesse ritmo seria O(n) sobre cinco mil linhas quatro vezes por
-segundo, e a janela pararia de responder justamente quando ha trabalho.
+as linhas que mudaram - as dos itens em andamento e as dos que trocaram de
+estado desde a ultima vez. Redesenhar a fila inteira nesse ritmo e O(n):
+com os 21 mil arquivos de uma pasta vendor, eram 0,8 s por redesenhada, a
+janela parava de responder e as transferencias ficavam tres vezes mais lentas
+(o Tk segurava o GIL).
 
-A lista completa so e reconstruida quando a fila muda de verdade (item novo,
-item que terminou, reordenacao), e ainda assim com um atraso curto para
-agrupar varias mudancas seguidas numa unica redesenhada.
+A lista completa so e reconstruida quando a LISTA muda (item novo, item
+removido, reordenacao): GerenciadorFila.mudancas() diz qual dos dois casos.
 """
 from __future__ import annotations
 
@@ -63,6 +64,9 @@ class FilaView(ttk.Frame):
         self.ao_status = ao_status
         self._por_iid: Dict[str, int] = {}     # iid -> id do item
         self._linhas: Dict[int, str] = {}      # id do item -> iid
+        #: o que esta desenhado em cada linha: so chama o Tk se mudou
+        self._desenhado: Dict[int, tuple] = {}
+        self._versao = -1
         self._sujo = False
         self._pendente = None
 
@@ -120,16 +124,19 @@ class FilaView(ttk.Frame):
     # Desenho
     # ------------------------------------------------------------------
     def marcar_sujo(self) -> None:
-        """Chamado de OUTRA thread (a da fila): so levanta a bandeira."""
+        """Pede a lista inteira de novo no proximo tick. Pode vir de outra
+        thread: so levanta a bandeira."""
         self._sujo = True
 
     def _tick(self) -> None:
         try:
-            if self._sujo:
+            versao, mudados = self.fila.mudancas()
+            if self._sujo or versao != self._versao:
                 self._sujo = False
+                self._versao = versao
                 self.redesenhar()
             else:
-                self._atualizar_em_curso()
+                self._atualizar(mudados)
             self._resumo()
         except tk.TclError:
             return           # janela fechando
@@ -140,29 +147,42 @@ class FilaView(ttk.Frame):
         self.tree.delete(*self.tree.get_children())
         self._por_iid.clear()
         self._linhas.clear()
+        self._desenhado.clear()
         for item in list(self.fila.itens):
             iid = "f%d" % item.id
-            self.tree.insert("", "end", iid=iid, values=self._valores(item),
-                             tags=self._tags(item))
+            linha = (self._valores(item), self._tags(item))
+            self.tree.insert("", "end", iid=iid, values=linha[0],
+                             tags=linha[1])
             self._por_iid[iid] = item.id
             self._linhas[item.id] = iid
+            self._desenhado[item.id] = linha
             if item.id in selecao:
                 self.tree.selection_add(iid)
 
-    def _atualizar_em_curso(self) -> None:
-        # inclui quem esta esperando para tentar de novo: a contagem
-        # regressiva precisa andar na tela
-        for item in self.fila.por_estado(RODANDO, ESPERANDO):
+    def _atualizar(self, mudados) -> None:
+        """Redesenha so as linhas que podem ter mudado: as que trocaram de
+        estado e as em curso (progresso e contagem regressiva de quem vai
+        tentar de novo)."""
+        itens = {i.id: i for i in self.fila.em_curso()}
+        for item_id in mudados:
+            if item_id not in itens:
+                item = self.fila.item(item_id)
+                if item is not None:
+                    itens[item_id] = item
+        for item in itens.values():
             iid = self._linhas.get(item.id)
             if iid is None:
                 self._sujo = True
                 return
+            linha = (self._valores(item), self._tags(item))
+            if self._desenhado.get(item.id) == linha:
+                continue
             try:
-                self.tree.item(iid, values=self._valores(item),
-                               tags=self._tags(item))
+                self.tree.item(iid, values=linha[0], tags=linha[1])
             except tk.TclError:
                 self._sujo = True
                 return
+            self._desenhado[item.id] = linha
 
     @staticmethod
     def _tags(item) -> tuple:

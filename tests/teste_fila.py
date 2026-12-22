@@ -411,6 +411,247 @@ def teste_backoff():
            "tem jitter: oito transferencias que caem juntas nao voltam juntas")
 
 
+# ---------------------------------------------------------------------------
+# Ler pastas inteiras
+# ---------------------------------------------------------------------------
+class _ArvoreFalsa:
+    """Remote de mentira sobre um dicionario: {pasta: [Entry, ...]}.
+
+    Da para simular o que um servidor de verdade tem e o servidor de teste
+    nao: subpasta sem permissao, atalho para pasta, atalho quebrado, conexao
+    que cai no meio.
+    """
+
+    def __init__(self, arvore, proibidas=(), links=None, cai_em=None,
+                 atraso=0.0):
+        self.arvore = arvore
+        self.proibidas = set(proibidas)
+        self.links = links or {}        # caminho do link -> Entry do alvo
+        self.cai_em = cai_em            # pasta em que ESTA conexao cai; "*": na primeira
+        self.atraso = atraso
+        self.listadas = []
+        self.tentativas = 0
+        self.fechada = False
+
+    @staticmethod
+    def juntar(base, nome):
+        return base.rstrip("/") + "/" + nome
+
+    @staticmethod
+    def nome(caminho):
+        return caminho.rstrip("/").rsplit("/", 1)[-1]
+
+    def listar(self, caminho):
+        from ftpzilla.remotes.base import ErroPermanente, ErroTransitorio
+        self.tentativas += 1
+        if self.atraso:
+            time.sleep(self.atraso)
+        if self.cai_em in (caminho, "*"):
+            raise ErroTransitorio("conexao caiu")
+        if caminho in self.proibidas:
+            raise ErroPermanente("Permission denied")
+        self.listadas.append(caminho)
+        return list(self.arvore.get(caminho, []))
+
+    def stat(self, caminho):
+        from ftpzilla.remotes.base import Entry
+        if caminho in self.links:
+            return self.links[caminho]
+        if caminho in self.arvore:
+            return Entry(name=self.nome(caminho), is_dir=True)
+        pai, _, nome = caminho.rpartition("/")
+        for e in self.arvore.get(pai or "/", []):
+            if e.name == nome:
+                # link fora de self.links nao aponta para nada: quebrado
+                return None if e.is_link else e
+        return None
+
+    def fechar(self):
+        self.fechada = True
+
+
+def _arvore_laravel():
+    from ftpzilla.remotes.base import Entry
+
+    def arq(nome, tam=10):
+        return Entry(name=nome, size=tam, mtime=1000.0)
+
+    def pasta(nome):
+        return Entry(name=nome, is_dir=True)
+
+    def link(nome):
+        return Entry(name=nome, is_link=True)
+
+    arvore = {
+        "/site": [pasta("public"), pasta("storage"), pasta("vendor"),
+                  arq("artisan")],
+        "/site/public": [arq("index.php"), link("storage"), link("logo.png"),
+                         link("quebrado")],
+        "/site/storage": [pasta("app"), pasta("framework"), pasta("logs")],
+        "/site/storage/app": [pasta("public")],
+        "/site/storage/app/public": [arq("foto.jpg", 500)],
+        "/site/storage/framework": [pasta("sessions"), pasta("cache")],
+        "/site/storage/framework/sessions": [arq("sess1")],
+        "/site/storage/framework/cache": [],
+        "/site/storage/logs": [arq("laravel.log")],
+        "/site/vendor": [pasta("pkg%02d" % i) for i in range(12)],
+    }
+    for i in range(12):
+        arvore["/site/vendor/pkg%02d" % i] = [arq("a.php"), arq("b.php")]
+    links = {
+        "/site/public/storage": Entry(name="storage", is_dir=True),
+        "/site/public/logo.png": Entry(name="logo.png", size=777,
+                                       mtime=2000.0),
+    }
+    return arvore, links
+
+
+def teste_expandir_nao_desiste_por_uma_pasta():
+    """O caso do site Laravel: storage/framework/sessions e do usuario do
+    servidor web e nao abre para quem conecta. Antes, essa UMA pasta fazia a
+    selecao inteira nao entrar na fila, sem aviso nenhum."""
+    arvore, links = _arvore_laravel()
+    r = _ArvoreFalsa(arvore, proibidas={"/site/storage/framework/sessions"},
+                     links=links)
+    g = GerenciadorFila(None)
+    avisos, vazias, progresso = [], [], []
+    pares = g.expandir(r, BAIXAR, ["/site"], "C:/destino",
+                       avisos=avisos, vazias=vazias,
+                       progresso=lambda *a: progresso.append(a))
+    origens = {p[0] for p in pares}
+    checar("/site/vendor/pkg11/b.php" in origens,
+           "a vendor inteira entrou mesmo com uma pasta proibida no caminho")
+    checar("/site/storage/logs/laravel.log" in origens,
+           "e as pastas vizinhas da proibida tambem")
+    checar(not any("sessions" in o for o in origens),
+           "a pasta proibida ficou de fora")
+    checar(any("sessions" in a and "Permission denied" in a for a in avisos),
+           "e o motivo ficou registrado nos avisos")
+    igual(len(pares), 24 + 1 + 1 + 1 + 1 + 1,
+          "todos os outros arquivos vieram (vendor, artisan, index, foto, log,"
+          " e o atalho para arquivo)")
+
+    destinos = {p[0]: p for p in pares}
+    logo = destinos.get("/site/public/logo.png")
+    checar(logo is not None and logo[2] == 777,
+           "atalho para arquivo vem com o tamanho do arquivo de verdade")
+    checar("/site/public/storage" not in destinos,
+           "atalho para pasta nao e seguido (baixaria storage/app duas vezes)")
+    checar("/site/public/quebrado" not in destinos,
+           "atalho quebrado fica de fora em vez de falhar na fila")
+    checar(any("atalho para pasta" in a for a in avisos)
+           and any("quebrado" in a for a in avisos),
+           "e os dois atalhos aparecem nos avisos")
+    igual(vazias, ["C:/destino/site/storage/framework/cache"],
+          "a pasta vazia e devolvida para ser criada no destino")
+    checar(len(progresso) >= 10 and progresso[-1][0] == len(r.listadas),
+           "o progresso conta as pastas lidas (%d)" % len(progresso))
+
+
+def teste_expandir_paralelo():
+    arvore, links = _arvore_laravel()
+    g = GerenciadorFila(None)
+    inicio = time.monotonic()
+    sequencial = g.expandir(_ArvoreFalsa(arvore, links=links, atraso=0.01),
+                            BAIXAR, ["/site"], "C:/d")
+    tempo_sequencial = time.monotonic() - inicio
+
+    abertas = []
+
+    def abrir():
+        if len(abertas) >= 3:
+            from ftpzilla.remotes.base import ErroTransitorio
+            raise ErroTransitorio("421 too many connections")
+        r = _ArvoreFalsa(arvore, links=links, atraso=0.01)
+        abertas.append(r)
+        return r
+
+    inicio = time.monotonic()
+    paralelo = g.expandir_paralelo(abrir, BAIXAR, ["/site"], "C:/d",
+                                   conexoes=4)
+    gasto = time.monotonic() - inicio
+    igual(sorted(paralelo), sorted(sequencial),
+          "em paralelo acha exatamente o mesmo que em sequencia")
+    igual(len(abertas), 3,
+          "servidor que recusa a quarta conexao nao impede a leitura")
+    checar(all(len(r.listadas) > 0 for r in abertas),
+           "as tres conexoes trabalharam (%s pastas cada)"
+           % [len(r.listadas) for r in abertas])
+    checar(all(r.fechada for r in abertas), "e todas foram fechadas no fim")
+    igual([p[0] for p in paralelo], sorted(p[0] for p in paralelo),
+          "a lista sai na ordem das pastas, nao na ordem em que chegou")
+    checar(gasto < tempo_sequencial * 0.7,
+           "e mais rapido que uma conexao so (%.2fs contra %.2fs)"
+           % (gasto, tempo_sequencial))
+
+
+def teste_expandir_paralelo_sobrevive_a_conexao_que_cai():
+    arvore, links = _arvore_laravel()
+    g = GerenciadorFila(None)
+    esperado = g.expandir(_ArvoreFalsa(arvore, links=links), BAIXAR,
+                          ["/site"], "C:/d")
+    abertas = []
+
+    def abrir():
+        # a segunda conexao cai na primeira pasta que tentar ler
+        cai = "*" if len(abertas) == 1 else None
+        r = _ArvoreFalsa(arvore, links=links, cai_em=cai, atraso=0.005)
+        abertas.append(r)
+        return r
+
+    obtido = g.expandir_paralelo(abrir, BAIXAR, ["/site"], "C:/d",
+                                 conexoes=2)
+    checar(abertas[1].tentativas == 1 and not abertas[1].listadas,
+           "a segunda conexao caiu na primeira leitura")
+    igual(sorted(obtido), sorted(esperado),
+          "e a pasta dela foi lida pela outra: nada ficou de fora")
+
+    def so_uma_que_cai():
+        return _ArvoreFalsa(arvore, links=links, cai_em="/site/vendor")
+
+    from ftpzilla.remotes.base import ErroTransitorio
+    ajuda.levanta(ErroTransitorio,
+                  lambda: g.expandir_paralelo(so_uma_que_cai, BAIXAR,
+                                              ["/site"], "C:/d", conexoes=1),
+                  "sem conexao sobrando, a queda vira erro (e nao lista pela"
+                  " metade)")
+
+
+def teste_expandir_paralelo_sftp_de_verdade():
+    if not servidores.tem_paramiko():
+        pular("paramiko nao instalado")
+    from ftpzilla.remotes.sftp import SftpRemote, impressao
+    with PastaTemp() as tmp:
+        raiz = os.path.join(tmp, "servidor")
+        for p in range(8):
+            for a in range(5):
+                escrever(os.path.join(raiz, "vendor", "p%d" % p, "src",
+                                      "f%d.php" % a), b"x" * (a + 1))
+        os.makedirs(os.path.join(raiz, "vendor", "vazia"))
+        with servidores.servidor_sftp(raiz) as (host, porta, chave):
+            site = Site(nome="t", kind="sftp", host=host, porta=porta,
+                        usuario=servidores.USUARIO, senha=servidores.SENHA,
+                        usar_agente=False)
+            site.opcoes["aceitar_chave"] = "uma_vez"
+            site.opcoes["chave_aceita"] = impressao(chave)
+
+            def abrir():
+                r = SftpRemote(site)
+                r.conectar()
+                return r
+
+            g = GerenciadorFila(None)
+            vazias = []
+            pares = g.expandir_paralelo(abrir, BAIXAR, ["/vendor"],
+                                        "C:/destino", conexoes=4,
+                                        vazias=vazias)
+            igual(len(pares), 40, "os 40 arquivos das 8 pastas")
+            checar(all(p[1].startswith("C:/destino/vendor/p") for p in pares),
+                   "com a estrutura mantida no destino")
+            igual(vazias, ["C:/destino/vendor/vazia"],
+                  "e a pasta vazia volta para ser criada")
+
+
 TESTES = [teste_store_basico, teste_rodando_vira_pausado_ao_abrir,
           teste_progresso_e_gravado_em_lote, teste_segmentos,
           teste_prioridade_fracionaria, teste_baixa_de_verdade,
@@ -418,7 +659,10 @@ TESTES = [teste_store_basico, teste_rodando_vira_pausado_ao_abrir,
           teste_fila_sobrevive_a_fechar, teste_pausar_e_cancelar,
           teste_site_sumido_vira_falha,
           teste_erro_transitorio_agenda_nova_tentativa,
-          teste_fila_mostra_a_contagem_para_a_nova_tentativa, teste_backoff]
+          teste_fila_mostra_a_contagem_para_a_nova_tentativa, teste_backoff,
+          teste_expandir_nao_desiste_por_uma_pasta, teste_expandir_paralelo,
+          teste_expandir_paralelo_sobrevive_a_conexao_que_cai,
+          teste_expandir_paralelo_sftp_de_verdade]
 
 if __name__ == "__main__":
     raise SystemExit(ajuda.rodar(TESTES, "Fila de transferencias"))

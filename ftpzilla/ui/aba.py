@@ -156,9 +156,11 @@ class AbaSite(ttk.Frame):
             escolha = dialogos.confirmar_chave_host(
                 self.janela, exc.host, exc.fingerprint, exc.mudou)
             if escolha in ("salvar", "uma_vez"):
+                # a resposta vale so para a chave mostrada e so nesta sessao;
+                # "salvar" grava a chave no known_hosts na proxima conexao
+                # (ver sftp.py). Nao vai para o sites.json.
                 self.site.opcoes["aceitar_chave"] = escolha
-                if escolha == "salvar":
-                    self.janela.salvar_sites()
+                self.site.opcoes["chave_aceita"] = exc.fingerprint
                 self._reconectar()
                 return
         elif isinstance(exc, ErroAutenticacao) and not self._tentou_senha:

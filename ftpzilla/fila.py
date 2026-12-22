@@ -32,7 +32,7 @@ from .fila_store import (ATIVOS, BAIXAR, CANCELADO, CONCLUIDO, ENCERRADOS,
                          FilaStore)
 from .medidor import Limitador, Medidor, MedidorGlobal
 from .pool import PoolConexoes, PoolLocal
-from .remotes.base import Cancelado, ErroRemoto
+from .remotes.base import Cancelado, ErroPermanente, ErroRemoto
 from .remotes.local import LocalRemote
 
 logger = log.get()
@@ -141,6 +141,16 @@ class GerenciadorFila:
         # derruba a segunda. Descoberto na pratica, nao configurado.
         self._sem_paralelismo = set()
         self._rodando = 0
+        # o que a interface precisa redesenhar. Com dezenas de milhares de
+        # itens (uma pasta vendor inteira), refazer a lista a cada arquivo
+        # concluido travava a janela por quase um segundo a cada 250 ms e
+        # roubava o GIL das transferencias. A versao muda quando entra, sai
+        # ou troca de lugar algum item; o resto e so "estes ids mudaram".
+        self._versao = 0
+        self._mudados: set = set()
+        #: indice a partir do qual pode haver item esperando (ver _despachar);
+        #: volta a zero sempre que um item volta a esperar ou a lista muda
+        self._inicio_despacho = 0
 
     # ------------------------------------------------------------------
     # Ciclo de vida
@@ -207,6 +217,7 @@ class GerenciadorFila:
                 item.id = novo_id
                 self.itens.append(item)
                 self._por_id[novo_id] = item
+            self._lista_mudou()
             self._recalcular_totais()
         self._avisar()
         self._acordar.set()
@@ -228,37 +239,68 @@ class GerenciadorFila:
         return out
 
     def expandir(self, remote, sentido: str, caminhos, pasta_destino: str,
-                 destino_remote=None, cancelar=None):
+                 destino_remote=None, cancelar=None, progresso=None,
+                 avisos=None, vazias=None):
         """Percorre pastas e devolve a lista de pares de arquivo.
 
         Roda numa thread de trabalho (nao na do Tkinter): uma pasta remota
         com muitos niveis leva tempo, e a janela nao pode congelar enquanto
         isso acontece.
+
+        - progresso(pastas_lidas, arquivos, pasta_atual): chamado a cada
+          pasta lida, da thread de trabalho.
+        - avisos: lista que recebe o que ficou de fora e por que. Uma
+          subpasta sem permissao de leitura (storage/framework de um site
+          Laravel, por exemplo) NAO derruba o resto: antes, uma unica pasta
+          dessas fazia a selecao inteira nao entrar na fila.
+        - vazias: lista que recebe as pastas de destino que nao tem nenhum
+          arquivo dentro, para quem chamou cria-las (a fila so leva arquivo).
+
+        Atalho (link) que aponta para pasta nao e seguido: no servidor ele
+        costuma apontar para outra parte da mesma arvore (public/storage ->
+        storage/app/public), e segui-lo baixaria tudo duas vezes, ou em laco.
         """
-        destino_remote = destino_remote or LocalRemote()
-        pares = []
+        return _Percurso(destino_remote, cancelar, progresso,
+                         avisos, vazias).rodar([remote], caminhos,
+                                               pasta_destino)
 
-        def descer(origem_dir: str, destino_dir: str) -> None:
-            for e in remote.listar(origem_dir):
-                if cancelar is not None and cancelar.is_set():
-                    raise Cancelado()
-                o = remote.juntar(origem_dir, e.name)
-                d = destino_remote.juntar(destino_dir, e.name)
-                if e.is_dir and not e.is_link:
-                    descer(o, d)
-                else:
-                    pares.append((o, d, e.size, e.mtime))
+    def expandir_paralelo(self, abrir, sentido: str, caminhos,
+                          pasta_destino: str, destino_remote=None,
+                          conexoes: int = 4, cancelar=None, progresso=None,
+                          avisos=None, vazias=None):
+        """Como expandir(), lendo varias pastas ao mesmo tempo.
 
-        for caminho in caminhos:
-            info = remote.stat(caminho)
-            nome = remote.nome(caminho)
-            alvo = destino_remote.juntar(pasta_destino, nome)
-            if info is not None and info.is_dir:
-                descer(caminho, alvo)
-            else:
-                pares.append((caminho, alvo,
-                              info.size if info else -1,
-                              info.mtime if info else 0.0))
+        Listar e uma ida e volta ao servidor POR PASTA: uma vendor de site
+        PHP tem milhares delas, e numa conexao so a leitura levava minutos
+        sem a fila mostrar nada - parecia que pasta nao baixava. Com quatro
+        conexoes o tempo cai para perto de um quarto.
+
+        abrir() devolve uma conexao nova, ja conectada. A primeira tem que
+        abrir; as outras sao bonus: servidor que limita sessoes por IP so
+        deixa a leitura com menos conexoes, nao a impede.
+        """
+        conexoes_abertas = [abrir()]
+        try:
+            for _ in range(max(0, int(conexoes) - 1)):
+                try:
+                    conexoes_abertas.append(abrir())
+                except Exception as e:      # noqa: BLE001 - bonus, nao exige
+                    logger.info("Lendo pastas com %d conexao(oes): a "
+                                "seguinte nao abriu (%s).",
+                                len(conexoes_abertas), e)
+                    break
+            percurso = _Percurso(destino_remote, cancelar, progresso,
+                                 avisos, vazias)
+            pares = percurso.rodar(conexoes_abertas, caminhos, pasta_destino)
+        finally:
+            for r in conexoes_abertas:
+                try:
+                    r.fechar()
+                except Exception:       # noqa: BLE001
+                    pass
+        # varias threads terminam fora de ordem: a fila fica na ordem das
+        # pastas, como a pessoa ve no painel
+        pares.sort(key=lambda p: p[0])
         return pares
 
     # ------------------------------------------------------------------
@@ -316,6 +358,7 @@ class GerenciadorFila:
                 if item.cancelar is not None:
                     item.cancelar.set()
                 item.estado = CANCELADO
+                self._mudados.add(item.id)
                 self.store.atualizar(item.id, estado=CANCELADO)
                 self.global_medidor.desistir(item.id)
                 if apagar_parcial and item.sentido == BAIXAR:
@@ -338,6 +381,7 @@ class GerenciadorFila:
                 if item is not None and item in self.itens:
                     self.itens.remove(item)
             self.store.remover(list(ids))
+            self._lista_mudou()
             self._recalcular_totais()
         self._avisar()
 
@@ -349,6 +393,7 @@ class GerenciadorFila:
             self._por_id = {i.id: i for i in restantes}
             self.store.limpar()
             self.global_medidor.zerar()
+            self._lista_mudou()
             self._recalcular_totais()
         self._avisar()
         return n
@@ -389,6 +434,7 @@ class GerenciadorFila:
                 item.prioridade = nova
                 self.store.atualizar(item.id, prioridade=nova)
                 self._ordenar()
+            self._lista_mudou()
         self._avisar()
 
     def definir_limite(self, kbs: int) -> None:
@@ -415,29 +461,44 @@ class GerenciadorFila:
             if self._pausada:
                 return proximo
             agora = time.time()
-            for item in self.itens:
+            # site cujo pool ja esta cheio nesta passada: sem isto cada item
+            # esperando perguntava ao pool (que tem trava propria) e, com
+            # milhares na fila, o despacho virava o gargalo
+            cheios = set()
+            # tudo antes de _inicio_despacho ja nao esta esperando: sem isto
+            # cada arquivo concluido fazia o despacho atravessar de novo os
+            # milhares de concluidos do comeco da fila
+            inicio = min(self._inicio_despacho, len(self.itens))
+            novo_inicio = inicio
+            for indice in range(inicio, len(self.itens)):
                 if self._rodando >= self.max_global:
                     break
-                if item.estado != ESPERANDO:
-                    continue
-                if item.site_id in self._sites_pausados:
-                    continue
-                if item.proxima_em > agora:
-                    proximo = min(proximo, item.proxima_em - agora)
-                    continue
-                pool = self._pool_do(item)
-                if pool is None:
-                    self._mudar(item, FALHOU,
-                                erro="O site deste item nao existe mais.")
-                    continue
-                if pool is not self._pool_local and pool.livres <= 0:
-                    continue
-                item.cancelar = threading.Event()
-                item.medidor = Medidor()
-                self._mudar(item, RODANDO, erro="")
-                self.global_medidor.registrar(item.id, item.medidor)
-                self._rodando += 1
-                self._executor.submit(self._rodar, item)
+                item = self.itens[indice]
+                if item.estado == ESPERANDO:
+                    if item.site_id in cheios or \
+                            item.site_id in self._sites_pausados:
+                        continue
+                    if item.proxima_em > agora:
+                        proximo = min(proximo, item.proxima_em - agora)
+                        continue
+                    pool = self._pool_do(item)
+                    if pool is None:
+                        self._mudar(item, FALHOU,
+                                    erro="O site deste item nao existe mais.")
+                    elif pool is not self._pool_local and pool.livres <= 0:
+                        cheios.add(item.site_id)
+                        continue
+                    else:
+                        item.cancelar = threading.Event()
+                        item.medidor = Medidor()
+                        self._mudar(item, RODANDO, erro="")
+                        self.global_medidor.registrar(item.id, item.medidor)
+                        self._rodando += 1
+                        self._executor.submit(self._rodar, item)
+                # chegou aqui: o item nao esta (mais) esperando
+                if novo_inicio == indice:
+                    novo_inicio = indice + 1
+            self._inicio_despacho = novo_inicio
         return proximo
 
     def registrar_site(self, site) -> None:
@@ -530,6 +591,13 @@ class GerenciadorFila:
             info = remoto.stat(item.origem)
             tamanho = info.size if info else -1
             item.tamanho = tamanho
+        if tamanho < transfer.LIMIAR_SEGMENTO and \
+                item.site_id not in self._sem_paralelismo:
+            # arquivo pequeno nunca segmenta: nem conta a fila. Contar era
+            # percorrer TODOS os itens a cada arquivo que comecava, e numa
+            # pasta vendor (milhares de arquivos de poucos KB) isso sozinho
+            # ja tornava a fila quadratica
+            return None
         with self._lock:
             esperando = sum(1 for i in self.itens if i.estado == ESPERANDO)
         if item.site_id in self._sem_paralelismo:
@@ -682,7 +750,15 @@ class GerenciadorFila:
         item.estado = estado
         for k, v in campos.items():
             setattr(item, k, v)
+        if estado == ESPERANDO:
+            self._inicio_despacho = 0
+        self._mudados.add(item.id)
         self.store.atualizar(item.id, estado=estado, **campos)
+
+    def _lista_mudou(self) -> None:
+        """Entrou, saiu ou trocou de lugar algum item (com a trava)."""
+        self._versao += 1
+        self._inicio_despacho = 0
 
     def _ordenar(self) -> None:
         self.itens.sort(key=lambda i: (i.prioridade, i.id))
@@ -715,6 +791,27 @@ class GerenciadorFila:
         with self._lock:
             return [i for i in self.itens if i.estado in estados]
 
+    def item(self, item_id: int) -> Optional[ItemFila]:
+        return self._por_id.get(item_id)
+
+    def mudancas(self):
+        """(versao, ids) do que mudou desde a ultima pergunta.
+
+        A versao so muda quando a LISTA muda (entrou, saiu, reordenou): ai
+        a interface redesenha tudo. Fora isso, basta redesenhar os ids.
+        """
+        with self._lock:
+            mudados, self._mudados = self._mudados, set()
+            return self._versao, mudados
+
+    def em_curso(self) -> List[ItemFila]:
+        """Os itens cuja linha muda sem mudar de estado: o progresso de quem
+        esta rodando e a contagem regressiva de quem vai tentar de novo."""
+        with self._lock:
+            return [i for i in self.itens
+                    if i.estado == RODANDO
+                    or (i.estado == ESPERANDO and i.tentativas)]
+
     def esperar_vazia(self, timeout: float = 60.0) -> bool:
         """So para testes e para fechar o programa: espera a fila esvaziar."""
         fim = time.time() + timeout
@@ -726,3 +823,165 @@ class GerenciadorFila:
                 return True
             time.sleep(0.05)
         return False
+
+
+# ---------------------------------------------------------------------------
+# Leitura de arvores de pastas
+# ---------------------------------------------------------------------------
+class _Percurso:
+    """A leitura de uma arvore de pastas, por uma ou varias conexoes.
+
+    Uma lista de pastas a ler e cada conexao, na sua thread, pega a proxima.
+    "Pendentes" conta as que estao na lista E as que estao sendo lidas: a
+    leitura so acabou quando chega a zero, e nao quando a lista esvazia (uma
+    pasta em leitura ainda pode trazer subpastas).
+    """
+
+    def __init__(self, destino_remote, cancelar, progresso, avisos, vazias):
+        self.destino_remote = destino_remote or LocalRemote()
+        self.cancelar = cancelar
+        self.progresso = progresso
+        self.avisos = avisos if avisos is not None else []
+        self.vazias = vazias
+        self.pares = []
+        self._tarefas = []
+        self._pendentes = 0
+        self._lidas = 0
+        self._vivos = 0
+        self._erro: Optional[BaseException] = None
+        self._cond = threading.Condition()
+
+    def _cancelado(self) -> bool:
+        return self.cancelar is not None and self.cancelar.is_set()
+
+    def rodar(self, conexoes, caminhos, pasta_destino: str):
+        primeira = conexoes[0]
+        raizes = []
+        for caminho in caminhos:
+            if self._cancelado():
+                raise Cancelado()
+            info = primeira.stat(caminho)
+            alvo = self.destino_remote.juntar(pasta_destino,
+                                              primeira.nome(caminho))
+            if info is not None and info.is_dir:
+                # pasta escolhida a dedo: aqui um link e seguido, foi pedido
+                raizes.append((caminho, alvo))
+            else:
+                self.pares.append((caminho, alvo,
+                                   info.size if info else -1,
+                                   info.mtime if info else 0.0))
+        # pilha: a ultima a entrar e a primeira lida, entao entra de tras
+        # para frente para sair na ordem do painel
+        self._tarefas = list(reversed(raizes))
+        self._pendentes = len(raizes)
+        self._vivos = len(conexoes)
+        if raizes and len(conexoes) == 1:
+            self._trabalhar(primeira)
+        elif raizes:
+            threads = [threading.Thread(target=self._trabalhar, args=(r,),
+                                        name="ler-pastas-%d" % n, daemon=True)
+                       for n, r in enumerate(conexoes)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+        if self._erro is not None:
+            raise self._erro
+        if self._cancelado():
+            raise Cancelado()
+        # o mesmo par pode vir duas vezes (pasta selecionada junto com uma
+        # pasta de dentro dela): duas transferencias do mesmo arquivo para o
+        # mesmo destino brigariam pelo .parcial
+        vistos = set()
+        unicos = []
+        for par in self.pares:
+            if (par[0], par[1]) not in vistos:
+                vistos.add((par[0], par[1]))
+                unicos.append(par)
+        return unicos
+
+    def _trabalhar(self, remote) -> None:
+        while True:
+            with self._cond:
+                while (not self._tarefas and self._pendentes > 0
+                       and self._erro is None and not self._cancelado()):
+                    self._cond.wait(0.2)
+                if self._erro is not None or self._cancelado() \
+                        or not self._tarefas:
+                    return
+                origem_dir, destino_dir = self._tarefas.pop()
+            try:
+                subpastas, pares, avisos, vazia = self._ler(
+                    remote, origem_dir, destino_dir)
+            except ErroPermanente as e:
+                # sem permissao, ou sumiu no meio: fica de fora sozinha
+                logger.warning("Pasta nao lida, ficou de fora: %s (%s)",
+                               origem_dir, e)
+                with self._cond:
+                    self.avisos.append("%s: %s" % (origem_dir, e))
+                    self._pendentes -= 1
+                    self._cond.notify_all()
+                continue
+            except BaseException as e:      # noqa: BLE001
+                with self._cond:
+                    self._vivos -= 1
+                    if self._vivos <= 0:
+                        self._erro = e
+                    else:
+                        # esta conexao caiu: outra le a pasta
+                        self._tarefas.append((origem_dir, destino_dir))
+                        logger.warning("Uma conexao de leitura caiu (%s); "
+                                       "seguindo com %d.", e, self._vivos)
+                    self._cond.notify_all()
+                return
+            with self._cond:
+                self.pares.extend(pares)
+                self.avisos.extend(avisos)
+                if vazia and self.vazias is not None:
+                    self.vazias.append(destino_dir)
+                self._tarefas.extend(reversed(subpastas))
+                self._pendentes += len(subpastas) - 1
+                self._lidas += 1
+                lidas, arquivos = self._lidas, len(self.pares)
+                self._cond.notify_all()
+            if self.progresso is not None:
+                self.progresso(lidas, arquivos, origem_dir)
+
+    def _ler(self, remote, origem_dir: str, destino_dir: str):
+        entradas = remote.listar(origem_dir)
+        subpastas, pares, avisos = [], [], []
+        for e in entradas:
+            o = remote.juntar(origem_dir, e.name)
+            d = self.destino_remote.juntar(destino_dir, e.name)
+            if e.is_link:
+                alvo = _resolver_link(remote, o, avisos)
+                if alvo is not None:
+                    pares.append((o, d, alvo.size, alvo.mtime or e.mtime))
+            elif e.is_dir:
+                subpastas.append((o, d))
+            else:
+                pares.append((o, d, e.size, e.mtime))
+        return subpastas, pares, avisos, not entradas
+
+
+def _resolver_link(remote, caminho: str, avisos):
+    """Entry do destino do link quando ele aponta para arquivo; None quando
+    aponta para pasta ou para nada (link quebrado)."""
+    try:
+        alvo = remote.stat(caminho)
+        motivo = "aponta para lugar nenhum"
+    except ErroRemoto as e:
+        alvo = None
+        motivo = str(e)
+    if alvo is None:
+        avisos.append("%s: atalho quebrado (%s)" % (caminho, motivo))
+        logger.warning("Atalho quebrado, ficou de fora: %s", caminho)
+        return None
+    if alvo.is_dir:
+        avisos.append("%s: atalho para pasta, nao seguido" % caminho)
+        logger.info("Atalho para pasta nao seguido: %s", caminho)
+        return None
+    # backend cujo stat nao segue o link (FTP sem MLST) devolve o proprio
+    # link: sem como saber se e pasta, vai como arquivo; se for pasta, o item
+    # falha sozinho na fila, sem levar os outros junto
+    return alvo

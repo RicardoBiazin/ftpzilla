@@ -488,7 +488,9 @@ class GerenteDialog(tk.Toplevel):
             escolha = confirmar_chave_host(self, exc.host, exc.fingerprint,
                                            exc.mudou)
             if escolha in ("salvar", "uma_vez"):
+                # a resposta vale so para a chave mostrada (ver sftp.py)
                 site.opcoes["aceitar_chave"] = escolha
+                site.opcoes["chave_aceita"] = exc.fingerprint
                 self.testar()
                 return
         self._mostrar_teste("Nao conectou: %s" % exc, "erro")

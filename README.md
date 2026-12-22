@@ -19,11 +19,11 @@ E mais quatro coisas que o FileZilla livre não faz:
 - **Nuvem.** Google Drive e OneDrive entram como qualquer outro servidor — mesma janela, mesma fila, mesma retomada.
 - **Retomada validada.** A fila vive em SQLite e sobrevive a fechar o programa ou desligar a máquina. Ao voltar, a transferência continua do byte exato — depois de conferir que o parcial local e o arquivo remoto ainda são os mesmos.
 - **Verificação do que chegou.** Quando o servidor sabe calcular hash (`XMD5`/`MD5`/`XCRC` no FTP, MD5 no Drive), o arquivo baixado é comparado com o do servidor. Quando não sabe, o programa diz que conferiu apenas o tamanho, em vez de fingir que verificou.
-- **Chave de host SSH conferida de verdade.** Servidor novo pergunta antes de conectar, com a impressão digital no mesmo formato que o OpenSSH imprime. Chave que mudou é recusada com alarde.
+- **Chave de host SSH conferida de verdade.** Servidor novo pergunta antes de conectar, com a impressão digital no mesmo formato que o OpenSSH imprime. Chave que mudou é recusada com alarde. A resposta "confio" vale só para a chave que foi mostrada e nunca é gravada no `sites.json`: o que fica guardado é a chave, no `known_hosts`.
 
 ## Estado
 
-Pronto e testado — mais de 500 verificações automáticas, quase todas contra servidores de verdade que a própria suíte sobe.
+Pronto e testado — mais de 650 verificações automáticas, quase todas contra servidores de verdade que a própria suíte sobe.
 
 - [x] **M1** — Base do projeto, abstração de acesso a arquivos, disco local, dois painéis navegáveis, temas.
 - [x] **M2** — FTP e FTPS navegáveis, gerente de sites, credenciais protegidas.
@@ -117,6 +117,20 @@ Medindo em rede local ou contra `localhost` você **não vai ver diferença** �
 
 E, principalmente: **a otimização nunca pode impedir a transferência**. Muitos servidores derrubam qualquer conexão simultânea (o `ftp.datasus.gov.br` é um deles). Quando isso acontece, o FTPZilla percebe pelo tipo de queda, desiste do paralelismo para aquele servidor e **continua com uma conexão só, a partir do que já tinha baixado** — em vez de ficar repetindo a mesma tentativa para sempre.
 
+### Baixar pastas inteiras
+
+Selecione pastas no painel do servidor e use **Transferir** (duplo clique, arrastar ou menu) ou **Baixar para...**: o programa lê a árvore inteira e põe cada arquivo na fila, mantendo a estrutura.
+
+Listar é uma ida e volta ao servidor **por pasta**, e a `vendor` de um site PHP tem milhares delas. Por isso:
+
+- a leitura usa até quatro conexões ao mesmo tempo (o mesmo limite do site). Servidor que recusa a segunda ou a terceira só deixa a leitura mais lenta, não a impede; conexão que cai no meio passa a pasta dela para outra;
+- a barra de status conta as pastas e os arquivos lidos enquanto lê;
+- subpasta sem permissão de leitura (como `storage/framework/sessions` de um Laravel, que é do usuário do servidor web) fica de fora **sozinha**, com o motivo no Log; o resto entra na fila;
+- atalho (link) para pasta não é seguido: no servidor ele costuma apontar para outra parte da mesma árvore (`public/storage` → `storage/app/public`), e segui-lo baixaria tudo duas vezes. Atalho para arquivo vem com o conteúdo do arquivo;
+- pasta vazia é criada no destino (a fila só leva arquivo).
+
+A fila aguenta dezenas de milhares de itens sem travar a janela: a cada 250 ms só são redesenhadas as linhas que mudaram, e o despacho não percorre de novo o que já terminou.
+
 ### Comparar e sincronizar
 
 `Ctrl+D` pinta os dois painéis. O diálogo de sincronização analisa a árvore, mostra linha por linha o que vai acontecer e só executa o que estiver marcado — sincronização apaga arquivo, e nada acontece antes de você ver a lista.
@@ -181,13 +195,13 @@ Nada depende de servidor externo: a suíte sobe um FTP/FTPS de verdade (`pyftpdl
 | `teste_seguranca` | DPAPI, mascaramento de log, o que vai para o disco |
 | `teste_ftp` | MLSD e LIST, `FEAT`, FTPS, reuso de sessão TLS, fuso do `LIST` |
 | `teste_resume` | Conexão cortada, validação de parcial, verificação por hash |
-| `teste_fila` | SQLite, prioridade fracionária, sobreviver a fechar o programa |
+| `teste_fila` | SQLite, prioridade fracionária, sobreviver a fechar o programa, ler pastas inteiras (permissão negada, atalhos, várias conexões, conexão que cai) |
 | `teste_segmentos` | Quando segmentar e, principalmente, quando **não** |
-| `teste_sftp` | SFTP, chaves modernas, `known_hosts`, chave trocada |
+| `teste_sftp` | SFTP, chaves modernas, `known_hosts`, chave trocada, resposta de confiança presa à chave |
 | `teste_compare` | Estados da comparação e planos de sincronização |
 | `teste_busca` | Busca recursiva, editor remoto, favoritos |
 | `teste_nuvem` | Drive e OneDrive: paginação, `Range`, envio em pedaços, 401 |
-| `teste_gui` | Fumaça da interface, 5.000 linhas, fluxo de ponta a ponta |
+| `teste_gui` | Fumaça da interface, 5.000 linhas, fluxo de ponta a ponta, baixar pastas do servidor |
 
 ## Estrutura
 

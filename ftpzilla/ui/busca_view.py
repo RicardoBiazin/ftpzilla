@@ -190,13 +190,19 @@ class BuscaDialog(tk.Toplevel):
         self.janela.status("Aberto: %s" % destino)
 
     def baixar(self) -> None:
-        sel = [a for a in self._selecionados() if not a.entrada.is_dir]
+        sel = self._selecionados()
         if not sel:
-            self.lb_status.configure(text="Escolha ao menos um arquivo.")
+            self.lb_status.configure(text="Escolha ao menos um item.")
             return
         aba = self.janela.aba_atual()
         pasta_local = aba.esquerda.caminho
         remoto_local = aba.esquerda.nav.remote
+        if any(a.entrada.is_dir for a in sel):
+            # pasta achada na busca vem inteira, como no painel
+            self.janela._expandir_e_enfileirar(
+                self.site, BAIXAR, self.painel.nav.remote,
+                [a.caminho for a in sel], pasta_local, remoto_local)
+            return
         pares = [(a.caminho, remoto_local.juntar(pasta_local, a.nome),
                   a.entrada.size, a.entrada.mtime) for a in sel]
         self.janela._enfileirar(self.site, BAIXAR, pares)

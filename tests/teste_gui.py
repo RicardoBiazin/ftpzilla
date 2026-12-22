@@ -1031,6 +1031,170 @@ def teste_fila_aparece_ao_abrir_com_itens_no_banco():
                 pass
 
 
+def _bombear(root, segundos, condicao):
+    """Roda o laco do Tk ate a condicao valer; devolve se valeu."""
+    fim = time.time() + segundos
+    while time.time() < fim:
+        root.update()
+        if condicao():
+            return True
+        time.sleep(0.02)
+    return False
+
+
+def teste_baixar_pastas_do_servidor():
+    """O caso que motivou a 1.6.6: selecionar pastas no painel do servidor e
+    baixar. Pelo "Baixar para..." as pastas sumiam da selecao e so os
+    arquivos soltos chegavam; pelo "Transferir", sem contagem nenhuma, a
+    leitura de uma vendor parecia travada."""
+    if not tem_display():
+        pular("sem display grafico")
+    import os
+    import servidores
+    if not servidores.tem_paramiko():
+        pular("paramiko nao instalado")
+    tk = _tk()
+    from ftpzilla.remotes.sftp import impressao
+    from ftpzilla.sites import Site
+    from ftpzilla.ui.janela import JanelaPrincipal
+
+    with PastaTemp() as tmp:
+        raiz = os.path.join(tmp, "servidor")
+        for pasta in ("vendor", "public"):
+            for p in range(3):
+                for a in range(4):
+                    escrever(os.path.join(raiz, pasta, "p%d" % p,
+                                          "f%d.php" % a), b"<?php %d" % a)
+        os.makedirs(os.path.join(raiz, "storage", "framework", "cache"))
+        escrever(os.path.join(raiz, "artisan"), b"#!/usr/bin/env php")
+        total = 2 * 3 * 4 + 1
+
+        with servidores.servidor_sftp(raiz) as (host, porta, chave):
+            root = tk.Tk()
+            root.withdraw()
+            try:
+                j = JanelaPrincipal(root)
+                site = Site(nome="Servidor SFTP", kind="sftp", host=host,
+                            porta=porta, usuario=servidores.USUARIO,
+                            senha=servidores.SENHA, usar_agente=False)
+                site.opcoes["usar_known_hosts_do_ssh"] = False
+                site.opcoes["aceitar_chave"] = "uma_vez"
+                site.opcoes["chave_aceita"] = impressao(chave)
+                j.abrir_site(site)
+                aba = j.aba_atual()
+                _bombear(root, 30, lambda: aba.direita is not None
+                         and len(aba.direita._itens) == 4)
+                igual(sorted(e.name for e in aba.direita._itens),
+                      ["artisan", "public", "storage", "vendor"],
+                      "o painel do servidor listou a raiz")
+
+                # 1) "Baixar para...", com as pastas E o arquivo selecionados
+                destino1 = os.path.join(tmp, "baixar_para")
+                os.makedirs(destino1)
+                aba.direita.tree.selection_set(aba.direita.tree.get_children())
+                j._baixar_para(aba.direita, destino1.replace("\\", "/"))
+                _bombear(root, 60, lambda: len(j.fila.itens) >= total
+                         and j.fila.esperar_vazia(0.01))
+                chegaram = sum(len(f) for _, _, f in os.walk(destino1))
+                igual(chegaram, total,
+                      "Baixar para... trouxe os arquivos de dentro das pastas")
+                checar(os.path.isfile(os.path.join(destino1, "vendor", "p2",
+                                                   "f3.php")),
+                       "com a estrutura de pastas mantida")
+                checar(os.path.isdir(os.path.join(destino1, "storage",
+                                                  "framework", "cache")),
+                       "e a pasta vazia foi criada (a fila so leva arquivo)")
+
+                # 2) "Transferir" (duplo clique / arrastar) so das pastas
+                destino2 = os.path.join(tmp, "transferir")
+                os.makedirs(destino2)
+                aba.esquerda.ir_para(destino2.replace("\\", "/"))
+                root.update()
+                antes = len(j.fila.itens)
+                estados = []
+                pastas = [e for e in aba.direita._itens if e.is_dir]
+                j.transferir(aba.direita, pastas)
+                checar("Lendo" in j.lb_status.cget("text"),
+                       "a barra de status avisa que esta lendo as pastas")
+                _bombear(root, 60, lambda: (
+                    estados.append(j.lb_status.cget("text")) or
+                    len(j.fila.itens) >= antes + total - 1
+                    and j.fila.esperar_vazia(0.01)))
+                chegaram = sum(len(f) for _, _, f in os.walk(destino2))
+                igual(chegaram, total - 1,
+                      "Transferir trouxe o conteudo das pastas selecionadas")
+                checar(any("arquivo(s) na fila" in s for s in estados),
+                       "e a barra de status conta o que entrou na fila")
+                j.fechar()
+            finally:
+                try:
+                    root.destroy()
+                except tk.TclError:
+                    pass
+
+
+def teste_fila_grande_nao_redesenha_tudo():
+    """Com milhares de itens, terminar UM arquivo nao pode refazer a lista
+    inteira: eram 0,8 s por vez com 21 mil itens, quatro vezes por segundo."""
+    if not tem_display():
+        pular("sem display grafico")
+    tk = _tk()
+    from ftpzilla.fila import GerenciadorFila
+    from ftpzilla.fila_store import BAIXAR, CONCLUIDO, RODANDO
+    from ftpzilla.ui.fila_view import FilaView
+
+    with PastaTemp():
+        root = tk.Tk()
+        root.withdraw()
+        g = GerenciadorFila(None)
+        g.abrir()
+        g.pausar_tudo()
+        try:
+            n = 5000
+            g.enfileirar(g.montar_itens(None, BAIXAR, [
+                ("/s/f%05d" % i, "C:/d/f%05d" % i, 100, 0.0)
+                for i in range(n)]))
+            v = FilaView(root, g)
+            v.pack()
+            redesenhos = []
+            original = v.redesenhar
+
+            def contar():
+                redesenhos.append(1)
+                original()
+
+            v.redesenhar = contar
+            v._tick()
+            igual(len(v.tree.get_children()), n, "a lista inteira aparece")
+            igual(len(redesenhos), 1, "uma redesenhada para a lista nova")
+
+            # tres itens mudam de estado, como faria a fila trabalhando
+            alvos = g.itens[:3]
+            with g._lock:
+                g._mudar(alvos[0], CONCLUIDO, bytes_feitos=100)
+                g._mudar(alvos[1], RODANDO)
+                g._mudar(alvos[2], CONCLUIDO, bytes_feitos=100)
+            inicio = time.perf_counter()
+            v._tick()
+            gasto = time.perf_counter() - inicio
+            igual(len(redesenhos), 1,
+                  "mudar o estado de tres itens nao redesenha a lista")
+            igual(v.tree.set("f%d" % alvos[0].id, "estado"), "Concluido",
+                  "mas a linha do item que terminou mudou")
+            igual(v.tree.set("f%d" % alvos[1].id, "estado"), "Transferindo",
+                  "e a do que comecou tambem")
+            checar(gasto < 0.1, "e o tick custou %.0f ms com %d itens"
+                   % (gasto * 1000, n))
+
+            g.remover([alvos[2].id])
+            v._tick()
+            igual(len(redesenhos), 2, "tirar item da fila redesenha a lista")
+            igual(len(v.tree.get_children()), n - 1, "com um item a menos")
+        finally:
+            g.fechar()
+            root.destroy()
+
+
 TESTES = [teste_tem_display, teste_temas, teste_icones_sobrevivem_ao_gc,
           teste_janela_monta, teste_treeview_grande,
           teste_menu_contexto_seleciona_item_sob_cursor,
@@ -1048,7 +1212,9 @@ TESTES = [teste_tem_display, teste_temas, teste_icones_sobrevivem_ao_gc,
           teste_formulario_vem_do_registro,
           teste_senha_protegida_nao_aparece_no_formulario,
           teste_fechar_com_fila_presa,
-          teste_fila_aparece_ao_abrir_com_itens_no_banco]
+          teste_fila_aparece_ao_abrir_com_itens_no_banco,
+          teste_baixar_pastas_do_servidor,
+          teste_fila_grande_nao_redesenha_tudo]
 
 if __name__ == "__main__":
     raise SystemExit(ajuda.rodar(TESTES, "Fumaca da interface"))

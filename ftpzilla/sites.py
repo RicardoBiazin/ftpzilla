@@ -24,6 +24,12 @@ logger = log.get()
 #: campos que existem como atributo de Site; o resto vai para 'opcoes'
 _ATRIBUTOS = None
 
+#: respostas que valem so enquanto o programa esta aberto e nunca vao para o
+#: arquivo. "aceitar_chave" gravado no sites.json fazia TODA conexao futura
+#: aceitar qualquer chave de host, inclusive a de quem estivesse no meio do
+#: caminho; agora ela e lida e descartada ao carregar.
+OPCOES_DA_SESSAO = ("aceitar_chave", "chave_aceita")
+
 
 @dataclass
 class Site:
@@ -156,7 +162,9 @@ class GerenteSites:
         conhecidos = _atributos()
         for bruto in dados.get("sites", []):
             limpo = {k: v for k, v in bruto.items() if k in conhecidos}
-            limpo["opcoes"] = dict(bruto.get("opcoes") or {})
+            limpo["opcoes"] = {k: v for k, v in
+                               dict(bruto.get("opcoes") or {}).items()
+                               if k not in OPCOES_DA_SESSAO}
             try:
                 self.sites.append(Site(**limpo))
             except TypeError as e:
@@ -175,6 +183,8 @@ class GerenteSites:
 
     def _para_json(self, site: Site) -> Dict:
         d = asdict(site)
+        for chave in OPCOES_DA_SESSAO:
+            d["opcoes"].pop(chave, None)
         for chave in remotes.campos_secretos(site.kind):
             escopo = "%s/%s" % (site.id, chave)
             if chave in d:
